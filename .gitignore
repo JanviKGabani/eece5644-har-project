@@ -1,0 +1,12 @@
+# Raw UCI download (re-downloadable; see README)
+data/raw/
+
+# Same rows as train.csv + test.csv stacked; rebuild with scripts/build_csv.py
+data/processed/har_full.csv
+
+*.zip
+.DS_Store
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
