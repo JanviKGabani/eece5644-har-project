@@ -25,7 +25,8 @@ os.environ.setdefault("PYTHONWARNINGS", "ignore")
 import numpy as np  # noqa: E402
 from sklearn.decomposition import PCA  # noqa: E402
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis  # noqa: E402
-from sklearn.model_selection import GridSearchCV, GroupKFold  # noqa: E402
+from joblib import parallel_config  # noqa: E402
+from sklearn.model_selection import GridSearchCV, GroupKFold, ParameterGrid  # noqa: E402
 from sklearn.pipeline import make_pipeline  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
 
@@ -68,15 +69,33 @@ def sanity_checks(d):
     return lines
 
 
+def log(msg=""):
+    """Timestamped progress line, flushed at once so it shows up in redirected logs too."""
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}" if msg else "", flush=True)
+
+
+def fmt_minutes(seconds):
+    return f"{seconds / 60:.1f} min" if seconds >= 60 else f"{seconds:.0f} s"
+
+
+def cell_size(clf, red, quick):
+    """(hyperparameter settings, model fits) for one configuration: settings x folds + 1 refit."""
+    _, grid = build_pipeline(red, clf, quick=quick)
+    n_settings = len(ParameterGrid(grid))
+    return n_settings, n_settings * N_FOLDS + 1
+
+
 def run_cell(clf, red, d, out_runs, args):
     path = out_runs / f"{clf}__{red}.json"
-    if path.exists() and not args.force:
-        return "cached"
     pipe, grid = build_pipeline(red, clf, quick=args.quick)
+    # -v: sklearn's "Fitting ..." line + occasional joblib progress; -vv: joblib reports every fit
+    # (sklearn's per-fit score lines come from worker processes and may not reach the console).
     gs = GridSearchCV(pipe, grid, scoring="f1_macro", cv=GroupKFold(N_FOLDS),
-                      n_jobs=args.n_jobs, refit=True, error_score="raise")
+                      n_jobs=args.n_jobs, refit=True, error_score="raise",
+                      verbose={0: 0, 1: 1}.get(args.verbose, 3))
+    joblib_verbose = {0: 0, 1: 5}.get(args.verbose, 10)
     t0 = time.perf_counter()
-    with warnings.catch_warnings(record=True) as caught:
+    with warnings.catch_warnings(record=True) as caught, parallel_config(verbose=joblib_verbose):
         warnings.simplefilter("always")
         gs.fit(d["X_train"], d["y_train"], groups=d["g_train"])
     grid_time = time.perf_counter() - t0
@@ -114,7 +133,7 @@ def run_cell(clf, red, d, out_runs, args):
     path.write_text(json.dumps(meta, indent=1))
     sc = scores(d["y_test"], y_pred)
     return (f"dims={dims:>3}  CV {100 * meta['cv_mean']:.2f}  test macro-F1 {sc['macro_f1']:.2f}  "
-            f"acc {sc['accuracy']:.2f}  ({grid_time:.0f}s)")
+            f"acc {sc['accuracy']:.2f}")
 
 
 def main():
@@ -127,7 +146,14 @@ def main():
     ap.add_argument("--force", action="store_true", help="re-run cells that are already cached")
     ap.add_argument("--analyze-only", action="store_true", help="skip training; use cached runs")
     ap.add_argument("--out", default=None, help="output folder (default results/ or results_quick/)")
+    ap.add_argument("-v", "--verbose", action="count", default=1,
+                    help="grid-search progress inside each configuration (-v: a few progress lines, "
+                         "-vv: a line after every finished fit)")
     args = ap.parse_args()
+    t_run = time.perf_counter()
+    # Line-buffer stdout so our lines and sklearn's stay in order with joblib's (stderr) progress,
+    # also when the output is redirected to a log file.
+    sys.stdout.reconfigure(line_buffering=True)
 
     out = ROOT / (args.out or ("results_quick" if args.quick else "results"))
     runs_dir, tab_dir, fig_dir = out / "runs", out / "tables", out / "figures"
@@ -140,38 +166,69 @@ def main():
         reductions = ["none"] + reductions   # every comparison is against the full-feature model
     n_boot = args.n_boot or (300 if args.quick else N_BOOT)
 
+    log(f"Mode: {'quick (smoke test)' if args.quick else 'full study'}; output folder {out}")
+    log("Loading data and running sanity checks")
     d = load_data()
     sanity = sanity_checks(d)
-    print("\n".join(sanity))
+    for line in sanity:
+        log(f"  ok: {line}")
 
     # ---------- train / tune / predict ----------
     if not args.analyze_only:
-        total = len(classifiers) * len(reductions)
-        t_start = time.perf_counter()
-        n = 0
-        for clf in classifiers:
-            for red in reductions:
-                n += 1
-                msg = run_cell(clf, red, d, runs_dir, args)
-                print(f"[{n:>3}/{total}] {clf:<7} {red:<11} {msg}   "
-                      f"(elapsed {(time.perf_counter() - t_start) / 60:.1f} min)", flush=True)
+        cells = [(clf, red) for clf in classifiers for red in reductions]
+        size = {c: cell_size(*c, args.quick) for c in cells}
+        todo = {c for c in cells if args.force or not (runs_dir / f"{c[0]}__{c[1]}.json").exists()}
+        fits_left = sum(size[c][1] for c in todo)
+        plural = lambda n, w: f"{n} {w}" + ("" if n == 1 else "s")  # noqa: E731
+        log(f"Stage 1/4, training: {plural(len(cells), 'configuration')} ({plural(len(classifiers), 'classifier')} × "
+            f"{plural(len(reductions), 'reduction')}); {len(cells) - len(todo)} already saved, {len(todo)} to run, "
+            f"{fits_left} model fits in total")
+        fits_done, train_secs, trained = 0, 0.0, 0
+        for n, c in enumerate(cells, 1):
+            clf, red = c
+            tag = f"[{n:>3}/{len(cells)}] {clf:<7} {red:<11}"
+            if c not in todo:
+                log(f"{tag} already saved, skipping")
+                continue
+            n_settings, n_fits = size[c]
+            log(f"{tag} starting: {n_settings} settings × {N_FOLDS} folds + refit = {n_fits} fits")
+            t0 = time.perf_counter()
+            msg = run_cell(clf, red, d, runs_dir, args)
+            dt = time.perf_counter() - t0
+            trained += 1
+            fits_done += n_fits
+            fits_left -= n_fits
+            train_secs += dt
+            # Rough: assumes later fits cost as much as the average so far. Later classifiers
+            # (RBF SVM, MLP) are slower than the first ones, so early estimates run low.
+            eta = f", about {fmt_minutes(train_secs / fits_done * fits_left)} left" if fits_left else ""
+            log(f"{tag} done in {fmt_minutes(dt)}: {msg}  "
+                f"[{trained}/{len(todo)} trained, elapsed {fmt_minutes(time.perf_counter() - t_run)}{eta}]")
+    else:
+        log("Stage 1/4, training: skipped (--analyze-only)")
 
     # ---------- statistics and tables ----------
     runs = load_runs(runs_dir, classifiers, reductions)
     if not runs:
         sys.exit("no cached runs found")
+    log(f"Stage 2/4, statistics: {len(runs)} saved configurations; bootstrap with B = {n_boot}, "
+        "per-subject Wilcoxon tests, knees")
     tables = analyze(runs, d["y_test"], d["g_test"], n_boot, SEED)
     pca_full = make_pipeline(StandardScaler(), PCA(svd_solver="full")).fit(d["X_train"])
     tables["pca_explained_variance"] = pca_variance_table(pca_full[-1])
     for name, df in tables.items():
         df.to_csv(tab_dir / f"{name}.csv", index=False, float_format="%.4f")
     (tab_dir / "sanity_checks.txt").write_text("\n".join(sanity) + "\n")
+    log(f"  wrote {len(tables) + 1} tables to {tab_dir}")
 
     # ---------- figures ----------
     s, pc, kn = tables["summary"], tables["per_class_f1"], tables["knees"]
     figs = []
+    n_figs = 9 + s.classifier.nunique()   # 9 shared figures + one confusion figure per classifier
+    log(f"Stage 3/4, figures: {n_figs} to draw")
 
     def fig(name, caption, fn, *a, **k):
+        log(f"  [{len(figs) + 1:>2}/{n_figs}] {name}")
         fn(*a, **k)
         figs.append((name, caption))
 
@@ -219,12 +276,14 @@ def main():
     fig("cv_vs_test.png", "CV estimate vs. held-out test score", plots.cv_vs_test, s, fig_dir / "cv_vs_test.png")
 
     # ---------- report ----------
-    info = {"quick": args.quick, "n_boot": n_boot, "sanity": sanity, "figures": figs,
+    log("Stage 4/4, report")
+    info ={"quick": args.quick, "n_boot": n_boot, "sanity": sanity, "figures": figs,
             "n_train": len(d["y_train"]), "n_test": len(d["y_test"]),
             "n_train_subj": len(set(d["g_train"])), "n_test_subj": len(set(d["g_test"])),
             "n_features": d["X_train"].shape[1]}
     write_report(out / "report.md", tables, info)
-    print(f"\nWrote tables to {tab_dir}\nWrote figures to {fig_dir}\nWrote report to {out / 'report.md'}")
+    log(f"  wrote {out / 'report.md'}")
+    log(f"Finished in {fmt_minutes(time.perf_counter() - t_run)}. Tables: {tab_dir}  Figures: {fig_dir}")
 
 
 if __name__ == "__main__":
