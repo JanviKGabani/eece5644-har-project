@@ -35,7 +35,10 @@ The cleaned data is already in `data/processed/`, so no download is needed.
 | `--analyze-only` | Skip training. Rebuild the tables, figures and report from the configurations already finished. |
 | `--force` | Re-train configurations that already have saved results. |
 | `--n-jobs 4` | Limit the number of CPU cores used (the default uses all of them). |
+| `-v` / `-vv` | Also show progress inside each configuration's grid search: a few progress lines (`-v`), or a line after every finished fit (`-vv`). |
 | `--n-boot 1000` | Change the number of bootstrap resamples (the default is 2000). |
+
+**Progress log.** Every line has a timestamp. Training prints a line when each configuration starts and when it finishes. The start line gives its position and the number of model fits it needs. The finish line gives its scores, the elapsed time and a rough estimate of the time left. That estimate is low early on, because the later classifiers (RBF SVM, MLP) are the slowest. The statistics, figures and report stages announce themselves as they run.
 
 **Runs can be resumed.** Each configuration is saved to `results/runs/` as soon as it finishes. If a run is interrupted, running the same command again skips the finished configurations and continues.
 
