@@ -146,7 +146,7 @@ def main():
     ap.add_argument("--force", action="store_true", help="re-run cells that are already cached")
     ap.add_argument("--analyze-only", action="store_true", help="skip training; use cached runs")
     ap.add_argument("--out", default=None, help="output folder (default results/ or results_quick/)")
-    ap.add_argument("-v", "--verbose", action="count", default=1,
+    ap.add_argument("-v", "--verbose", action="count", default=0,
                     help="grid-search progress inside each configuration (-v: a few progress lines, "
                          "-vv: a line after every finished fit)")
     args = ap.parse_args()
